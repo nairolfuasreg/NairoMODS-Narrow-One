@@ -1,0 +1,827 @@
+// ==UserScript==
+// @name         Narrow One Nuke
+// @namespace    narrow-one-nuke
+// @version      2.9
+// @description  Purely visual client-side nuke with settings menu (main menu button or F8). Compact squad sync + custom message + real siren.
+// @match        https://narrow.one/*
+// @match        https://*.narrow.one/*
+// @run-at       document-start
+// @grant        none
+// ==/UserScript==
+
+(() => {
+  'use strict';
+
+  const MENU_KEY = 'F8';
+  const STORE = 'n1nuke_cfg';
+  const MODEL_STORE = 'n1nuke_model';
+  const SYNC_PREFIX = 'N1:';
+  const SIREN_URL = 'https://www.myinstants.com/media/sounds/danger-siren-alarm_BfknMds.mp3';
+
+  const KEY_MAP = {
+    a: 'bombSize',
+    b: 'bombLight',
+    c: 'bombColor',
+    d: 'stripeColor',
+    e: 'dropHeight',
+    f: 'fallTime',
+    g: 'spin',
+    h: 'nose',
+    i: 'flash',
+    j: 'flashTime',
+    k: 'flashSize',
+    l: 'flashColor',
+    m: 'flashSoft',
+    n: 'blastSize',
+    o: 'blastHeight',
+    p: 'blastTime',
+    q: 'particles',
+    r: 'opacity',
+    s: 'fireColor',
+    t: 'smokeColor',
+    u: 'wave',
+    v: 'waveSpeed',
+    w: 'shake',
+    x: 'boomVolume',
+    y: 'whistleVolume',
+    z: 'customMsg'
+  };
+
+  const DEFAULTS = {
+    key: 'KeyG', offsetX: 0, offsetZ: 0,
+    bombSize: 6, bombLight: 100, bombColor: '#47523a', stripeColor: '#f2bf1a',
+    dropHeight: 400, fallTime: 5, spin: 1.5, nose: '-y',
+    flash: 20, flashTime: 1200, flashSize: 100, flashColor: '#fff8e0', flashSoft: false,
+    blastSize: 100, blastHeight: 100, blastTime: 14, particles: 900, opacity: 85,
+    fireColor: '#ff4005', smokeColor: '#2a2623', wave: true, waveSpeed: 24, shake: 20,
+    boomVolume: 50, whistleVolume: 50,
+    customMsg: 'NUKE INCOMING'
+  };
+
+  let cfg = { ...DEFAULTS };
+  let custom = null;
+  try {
+    const old = JSON.parse(localStorage.getItem(STORE) || '{}');
+    for (const k in DEFAULTS) if (typeof old[k] === typeof DEFAULTS[k]) cfg[k] = old[k];
+    custom = JSON.parse(localStorage.getItem(MODEL_STORE));
+  } catch (e) {}
+  const save = () => { try { localStorage.setItem(STORE, JSON.stringify(cfg)); } catch (e) {} };
+
+  // ========== Game instance capture ==========
+  let mainInstance = null;
+
+  const OriginalWebSocket = window.WebSocket;
+  window.WebSocket = class extends OriginalWebSocket {
+    constructor(...args) {
+      super(...args);
+      this.addEventListener('open', () => {
+        setTimeout(() => {
+          if (window.gameEngineInstance) return;
+          try {
+            const payload = JSON.stringify({
+              id: 'cap',
+              c: 'window.gameEngineInstance = main;'
+            });
+            const bytes = new TextEncoder().encode(payload);
+            const buffer = new ArrayBuffer(8 + bytes.length);
+            const view32 = new Uint32Array(buffer, 0, 2);
+            view32[0] = 55;
+            view32[1] = bytes.length;
+            new Uint8Array(buffer).set(bytes, 8);
+            this.dispatchEvent(new MessageEvent('message', { data: buffer }));
+          } catch (e) {}
+        }, 500);
+      });
+    }
+  };
+
+  const prevDesc = Object.getOwnPropertyDescriptor(window, 'gameEngineInstance');
+  let ref = null;
+  Object.defineProperty(window, 'gameEngineInstance', {
+    get: () => (prevDesc && prevDesc.get ? prevDesc.get.call(window) : ref),
+    set: (value) => {
+      ref = value;
+      mainInstance = value;
+      if (prevDesc && prevDesc.set) prevDesc.set.call(window, value);
+    },
+    configurable: true
+  });
+
+  // ========== Compact encode / decode (spaces → _) ==========
+  function encodePayload(x, z) {
+    const parts = [`X${(+x.toFixed(1))}`, `Z${(+z.toFixed(1))}`];
+    for (const [short, full] of Object.entries(KEY_MAP)) {
+      let val = cfg[full];
+      if (typeof val === 'boolean') val = val ? 1 : 0;
+      if (typeof val === 'string' && val.startsWith('#')) val = val.slice(1);
+      if (full === 'customMsg') {
+        // spaces → underscore, limit length, remove commas
+        val = String(val || '')
+          .slice(0, 28)
+          .replace(/,/g, '')
+          .replace(/ /g, '_');
+      }
+      parts.push(`${short}${val}`);
+    }
+    return SYNC_PREFIX + parts.join(',');
+  }
+
+  function decodePayload(text) {
+    if (!text.startsWith(SYNC_PREFIX)) return null;
+    const raw = text.slice(SYNC_PREFIX.length);
+    const data = {};
+    for (const part of raw.split(',')) {
+      if (!part) continue;
+      const key = part[0];
+      const valStr = part.slice(1);
+      if (key === 'X') { data.x = parseFloat(valStr); continue; }
+      if (key === 'Z') { data.z = parseFloat(valStr); continue; }
+      const full = KEY_MAP[key];
+      if (!full) continue;
+      if (full.endsWith('Color')) {
+        data[full] = '#' + valStr;
+      } else if (full === 'nose') {
+        data[full] = valStr;
+      } else if (full === 'customMsg') {
+        // underscore → space
+        data[full] = valStr.replace(/_/g, ' ');
+      } else if (full === 'flashSoft' || full === 'wave') {
+        data[full] = valStr === '1';
+      } else {
+        data[full] = parseFloat(valStr);
+      }
+    }
+    if (typeof data.x !== 'number' || typeof data.z !== 'number') return null;
+    return data;
+  }
+
+  // ========== Scenes & map ==========
+  const scenes = [];
+  const previous = window.__THREE_DEVTOOLS__;
+  window.__THREE_DEVTOOLS__ = {
+    dispatchEvent(event) {
+      try { previous?.dispatchEvent?.(event); } catch (e) {}
+      if (event?.detail?.isScene) scenes.push(new WeakRef(event.detail));
+    },
+  };
+  let middle = null;
+  const mapSet = Map.prototype.set;
+  Map.prototype.set = function (key, value) {
+    if (value && typeof value === 'object' && value.loadingText && typeof value.cb === 'function') {
+      const original = value.cb;
+      middle = null;
+      value.cb = function (message) {
+        const p = message?.type === 'gameplay-data' && message.gameplayData?.kingOfTheHillPosition;
+        if (p) middle = { x: p.x, y: p.y, z: p.z };
+        return original.apply(this, arguments);
+      };
+    }
+    return mapSet.call(this, key, value);
+  };
+
+  function findMap() {
+    for (let i = scenes.length - 1; i >= 0; i--) {
+      const scene = scenes[i].deref();
+      if (!scene) continue;
+      let map = null;
+      scene.traverse((o) => { if (!map && /^map/i.test(o.name)) map = o; });
+      if (!map) continue;
+      const meshes = [];
+      map.updateMatrixWorld(true);
+      map.traverse((o) => {
+        if (o.isMesh && o.geometry?.attributes.position && !/^(christmas|nuke)_/.test(o.name)) meshes.push(o);
+      });
+      if (meshes.length) return { scene, map, meshes };
+    }
+    return null;
+  }
+
+  function getPlayerPos() {
+    for (let i = scenes.length - 1; i >= 0; i--) {
+      const scene = scenes[i].deref();
+      if (!scene) continue;
+      let cam = null;
+      scene.traverse((o) => {
+        if (o.isCamera && o.isPerspectiveCamera) cam = o;
+      });
+      if (cam) {
+        cam.updateMatrixWorld(true);
+        const p = new (cam.position.constructor)();
+        cam.getWorldPosition(p);
+        return { x: p.x, y: p.y - 3, z: p.z };
+      }
+    }
+    return null;
+  }
+
+  function groundHeight(meshes, x, z, level) {
+    let best = -Infinity;
+    for (const mesh of meshes) {
+      const g = mesh.geometry, pos = g.attributes.position, e = mesh.matrixWorld.elements;
+      const count = g.index ? g.index.count : pos.count;
+      const point = (n) => {
+        const i = g.index ? g.index.getX(n) : n;
+        const a = pos.getX(i), b = pos.getY(i), c = pos.getZ(i);
+        return [0, 1, 2].map((r) => e[r] * a + e[4 + r] * b + e[8 + r] * c + e[12 + r]);
+      };
+      for (let n = 0; n + 2 < count; n += 3) {
+        const A = point(n), B = point(n + 1), C = point(n + 2);
+        const d = (B[2] - C[2]) * (A[0] - C[0]) + (C[0] - B[0]) * (A[2] - C[2]);
+        if (Math.abs(d) < 1e-9) continue;
+        const u = ((B[2] - C[2]) * (x - C[0]) + (C[0] - B[0]) * (z - C[2])) / d;
+        const v = ((C[2] - A[2]) * (x - C[0]) + (A[0] - C[0]) * (z - C[2])) / d;
+        if (u < 0 || v < 0 || u + v > 1) continue;
+        const y = u * A[1] + v * B[1] + (1 - u - v) * C[1];
+        if (y > best && (level === null || y < level + 6)) best = y;
+      }
+    }
+    return best > -Infinity ? best : level ?? 0;
+  }
+
+  // ---- Bomb model ----
+  const rgb = (hex) => [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16) / 255);
+  const linear = (c) => (c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4);
+  const tone = (color, shade, light) => color.map((c) => linear(Math.min(1, c * shade * light / 100)));
+
+  function placeholder(c) {
+    const P = [], C = [], I = [], SIDES = 16;
+    const profile = [[0, 0], [0.09, 0.04], [0.15, 0.13], [0.17, 0.28], [0.17, 0.5], [0.17, 0.57], [0.13, 0.72], [0.07, 0.85], [0.06, 1]];
+    profile.forEach(([w, y], r) => {
+      for (let s = 0; s <= SIDES; s++) {
+        const a = (s / SIDES) * 6.28319;
+        P.push(Math.cos(a) * w, y, Math.sin(a) * w);
+        C.push(...tone(rgb(y > 0.45 && y < 0.6 ? c.stripeColor : c.bombColor), 0.75 + 0.25 * Math.cos(a - 0.8), c.bombLight));
+        if (r && s) {
+          const k = r * (SIDES + 1) + s, j = k - SIDES - 1;
+          I.push(j - 1, j, k, j - 1, k, k - 1);
+        }
+      }
+    });
+    for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+      const n = P.length / 3;
+      for (const [w, y] of [[0.1, 0.75], [0.27, 0.88], [0.27, 1], [0.06, 1]]) {
+        P.push(dx * w, y, dz * w);
+        C.push(...tone(rgb(c.bombColor), 0.65, c.bombLight));
+      }
+      I.push(n, n + 1, n + 2, n, n + 2, n + 3);
+    }
+    return { P, C, I };
+  }
+
+  const TURN = {
+    '-y': ([x, y, z]) => [x, y, z], 'y': ([x, y, z]) => [x, -y, -z],
+    'x': ([x, y, z]) => [y, -x, z], '-x': ([x, y, z]) => [-y, x, z],
+    'z': ([x, y, z]) => [x, -z, y], '-z': ([x, y, z]) => [x, z, -y],
+  };
+
+  function parseObj({ obj, mtl }, c) {
+    const colors = {};
+    let name = '';
+    for (const line of (mtl || '').split('\n')) {
+      const [type, ...rest] = line.trim().split(/\s+/);
+      if (type === 'newmtl') name = rest.join(' ');
+      if (type === 'Kd') colors[name] = rest.map(Number);
+    }
+    const points = [], faces = [];
+    let color = null;
+    for (const line of obj.split('\n')) {
+      const [type, ...rest] = line.trim().split(/\s+/);
+      if (type === 'v') points.push(TURN[c.nose](rest.slice(0, 3).map(Number)));
+      else if (type === 'usemtl') color = colors[rest.join(' ')] || null;
+      else if (type === 'f') {
+        const ids = rest.map((t) => { const i = parseInt(t, 10); return i < 0 ? points.length + i : i - 1; });
+        for (let k = 1; k + 1 < ids.length; k++) faces.push({ ids: [ids[0], ids[k], ids[k + 1]], color });
+      }
+    }
+    const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
+    for (const p of points) p.forEach((v, a) => { lo[a] = Math.min(lo[a], v); hi[a] = Math.max(hi[a], v); });
+    const size = hi[1] - lo[1] || 1;
+    const P = [], C = [], I = [];
+    for (const f of faces) {
+      const [a, b, c3] = f.ids.map((i) => points[i]);
+      if (!a || !b || !c3) continue;
+      const u = b.map((v, k) => v - a[k]), w = c3.map((v, k) => v - a[k]);
+      const n = [u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0]];
+      const shade = 0.75 + 0.25 * (n[0] * 0.6 + n[1] * 0.5 + n[2] * 0.62) / (Math.hypot(...n) || 1);
+      for (const p of [a, b, c3]) {
+        I.push(I.length);
+        P.push((p[0] - (lo[0] + hi[0]) / 2) / size, (p[1] - lo[1]) / size, (p[2] - (lo[2] + hi[2]) / 2) / size);
+        C.push(...tone(f.color || rgb(c.bombColor), shade, c.bombLight));
+      }
+    }
+    return { P, C, I };
+  }
+
+  // ---- Shader ----
+  const VERTEX = `
+    attribute vec2 corner;
+    attribute vec4 seed;
+    uniform float age, scale, tall, life, speed, wave, opacity;
+    uniform vec3 origin, fireColor, smokeColor;
+    varying vec2 vCorner;
+    varying vec4 vColor;
+    void main() {
+      float rise = 1.0 - exp(-age * 0.4);
+      float a = seed.x * 6.28319, r, y, size;
+      float alpha = 1.0 - smoothstep(life * 0.65, life, age);
+      float heat = exp(-age * 0.45) * (0.6 + 0.4 * seed.z);
+      if (seed.w < 0.5) {
+        r = sqrt(seed.y) * 15.0 * rise + 1.0;
+        y = (36.0 * rise + (seed.z - 0.5) * 10.0 * rise - r * r * 0.02) * tall;
+        size = 1.0 + 3.5 * rise;
+      } else if (seed.w < 0.75) {
+        r = seed.z * (2.0 + 4.0 * (1.0 - seed.y)) * rise;
+        y = seed.y * 34.0 * rise * tall;
+        size = 1.0 + 2.2 * rise;
+      } else {
+        r = age * speed * (0.9 + 0.2 * seed.y);
+        y = seed.z * 2.0;
+        size = 1.5 + age * 0.8;
+        heat *= 0.3;
+        alpha = wave * (1.0 - smoothstep(0.8, 3.0, age));
+      }
+      vec3 p = origin + vec3(cos(a) * r, y, sin(a) * r) * scale;
+      vec3 fire = mix(fireColor, vec3(1.0, 0.95, 0.6), smoothstep(0.35, 0.9, heat));
+      vec3 smoke = smokeColor + seed.y * 0.1;
+      vColor = vec4(mix(smoke, fire, smoothstep(0.05, 0.45, heat)), alpha * opacity);
+      vCorner = corner;
+      vec4 view = viewMatrix * vec4(p, 1.0);
+      view.xy += corner * size * scale;
+      gl_Position = projectionMatrix * view;
+    }`;
+  const FRAGMENT = `
+    precision highp float;
+    varying vec2 vCorner;
+    varying vec4 vColor;
+    void main() {
+      float d = length(vCorner);
+      if (d > 1.0) discard;
+      gl_FragColor = vec4(vColor.rgb, vColor.a * (1.0 - smoothstep(0.5, 1.0, d)));
+    }`;
+
+  function baseClass(object, flag) {
+    for (let p = Object.getPrototypeOf(object); p; p = Object.getPrototypeOf(p)) {
+      if (Object.prototype.hasOwnProperty.call(p, flag)) return p.constructor;
+    }
+    return object.constructor;
+  }
+
+  // ---- Custom red message on screen ----
+  function showCustomMessage(text, duration = 4000) {
+    if (!text) return;
+    const el = document.createElement('div');
+    el.textContent = text;
+    el.style.cssText = `
+      position: fixed;
+      top: 18%;
+      left: 50%;
+      transform: translateX(-50%);
+      z-index: 99999;
+      color: #ff2020;
+      font-size: 42px;
+      font-weight: 900;
+      font-family: Impact, Arial Black, sans-serif;
+      text-shadow: 0 0 12px #ff0000, 0 0 24px #ff0000, 3px 3px 0 #000;
+      pointer-events: none;
+      text-align: center;
+      letter-spacing: 2px;
+      animation: nukeMsgPulse 0.6s ease-in-out infinite alternate;
+    `;
+    const style = document.createElement('style');
+    style.textContent = `
+      @keyframes nukeMsgPulse {
+        from { transform: translateX(-50%) scale(1); opacity: 1; }
+        to   { transform: translateX(-50%) scale(1.08); opacity: 0.85; }
+      }
+    `;
+    document.body.append(style, el);
+    setTimeout(() => {
+      el.remove();
+      style.remove();
+    }, duration);
+  }
+
+  // ---- Sound (real Danger Siren from Myinstants) + Flash + Shake ----
+  let sound = null;
+  let sirenAudio = null;
+
+  function playSound(c) {
+    sound = sound || new AudioContext();
+    sound.resume();
+    const now = sound.currentTime, boom = now + c.fallTime;
+
+    // Real Danger Siren Alarm
+    if (c.whistleVolume > 0) {
+      try {
+        if (sirenAudio) {
+          sirenAudio.pause();
+          sirenAudio = null;
+        }
+        sirenAudio = new Audio(SIREN_URL);
+        sirenAudio.volume = Math.min(1, c.whistleVolume / 100);
+        sirenAudio.play().catch(() => {});
+        // stop roughly when bomb hits
+        setTimeout(() => {
+          if (sirenAudio) {
+            sirenAudio.pause();
+            sirenAudio = null;
+          }
+        }, c.fallTime * 1000 + 200);
+      } catch (e) {
+        console.warn('[Nuke] Siren play failed', e);
+      }
+    }
+
+    // Explosion boom
+    if (c.boomVolume) {
+      const length = sound.sampleRate * 6, buffer = sound.createBuffer(1, length, sound.sampleRate);
+      const data = buffer.getChannelData(0);
+      for (let i = 0; i < length; i++) data[i] = (Math.random() * 2 - 1) * (1 - i / length) ** 2;
+      const noise = sound.createBufferSource(), low = sound.createBiquadFilter(), gain = sound.createGain();
+      noise.buffer = buffer;
+      low.type = 'lowpass';
+      low.frequency.setValueAtTime(1500, boom);
+      low.frequency.exponentialRampToValueAtTime(60, boom + 5);
+      gain.gain.value = 0.03 * c.boomVolume;
+      noise.connect(low).connect(gain).connect(sound.destination);
+      noise.start(boom);
+    }
+  }
+
+  function flash(c) {
+    if (!c.flash) return;
+    const el = document.createElement('div');
+    const fill = c.flashSoft ? `radial-gradient(closest-side, ${c.flashColor} 40%, transparent)` : c.flashColor;
+    el.style.cssText = `position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);pointer-events:none;z-index:500;
+      width:${c.flashSize}%;height:${c.flashSize}%;background:${fill};`;
+    document.body.append(el);
+    el.animate([{ opacity: c.flash / 100 }, { opacity: 0 }], { duration: c.flashTime, easing: 'ease-out' })
+      .onfinish = () => el.remove();
+  }
+
+  function shake(c) {
+    const canvas = [...document.querySelectorAll('canvas')].sort((a, b) => b.clientWidth - a.clientWidth)[0];
+    const s = c.shake / 3;
+    if (!canvas || !s) return;
+    const frames = Array.from({ length: 20 }, (_, i) => {
+      const fade = s * (1 - i / 19);
+      return { translate: `${(Math.random() - 0.5) * fade}px ${(Math.random() - 0.5) * fade}px` };
+    });
+    canvas.animate(frames, { duration: 1500 });
+  }
+
+  // ========== Send via real network ==========
+  function sendSync(x, z) {
+    try {
+      const network = mainInstance?.network;
+      if (!network || typeof network.sendChatMessage !== 'function') {
+        console.warn('[Nuke] network.sendChatMessage not available');
+        return;
+      }
+      const msg = encodePayload(x, z);
+      if (msg.length > 200) {
+        console.warn('[Nuke] Message too long:', msg.length);
+        return;
+      }
+      network.sendChatMessage(msg);
+      console.log('[Nuke] Sync sent:', msg.length, 'chars →', msg);
+    } catch (e) {
+      console.error('[Nuke] Send error:', e);
+    }
+  }
+
+  // ========== Receive ==========
+  const seenMessages = new Set();
+  function watchChat() {
+    const log = document.querySelector('.chat-log-container') || document.querySelector('.chat-container');
+    if (!log) return;
+
+    const obs = new MutationObserver((mutations) => {
+      for (const m of mutations) {
+        for (const node of m.addedNodes) {
+          if (node.nodeType !== 1) continue;
+          const text = (node.textContent || '').trim();
+          if (!text.includes('N1:')) continue;
+
+          node.style.display = 'none';
+          node.style.height = '0';
+          node.style.overflow = 'hidden';
+          node.style.opacity = '0';
+
+          // Match the whole N1:... payload (no spaces thanks to _ encoding)
+          const match = text.match(/N1:[^\s]*/);
+          if (!match) continue;
+
+          const data = decodePayload(match[0]);
+          if (!data) continue;
+
+          const key = data.x + ',' + data.z + ',' + (data.bombSize || 0);
+          if (seenMessages.has(key)) continue;
+          seenMessages.add(key);
+          setTimeout(() => seenMessages.delete(key), 20000);
+
+          const remoteCfg = { ...cfg };
+          for (const k of Object.values(KEY_MAP)) {
+            if (data[k] !== undefined) remoteCfg[k] = data[k];
+          }
+          dropAt(data.x, data.z, true, remoteCfg);
+        }
+      }
+    });
+    obs.observe(log, { childList: true, subtree: true });
+  }
+  setInterval(watchChat, 2000);
+  setTimeout(watchChat, 1500);
+
+  // ---- Drop ----
+  let active = false;
+  function dropAt(x, z, isRemote = false, overrideCfg = null) {
+    const c = overrideCfg || cfg;
+
+    const found = findMap();
+    if (active) return 'A bomb is already falling.';
+    if (!found) return 'No map found. Start a game first.';
+    const { scene, map, meshes } = found;
+    const materials = [];
+    scene.traverse((o) => { if (o.material) materials.push(...[].concat(o.material)); });
+    const clean = materials.filter((m) => m.isShaderMaterial && !m.fragmentShader.includes('christmasSnow'));
+    const gameMaterial = clean.find((m) => m.name === 'defaultDouble') || clean.find((m) => m.name === 'default');
+    if (!gameMaterial) return 'Game material not found.';
+
+    const sample = meshes[0];
+    const Geometry = baseClass(sample.geometry, 'isBufferGeometry');
+    const Attribute = baseClass(sample.geometry.attributes.position, 'isBufferAttribute');
+    const Material = baseClass(gameMaterial, 'isShaderMaterial');
+    const Mesh = baseClass(sample, 'isMesh');
+
+    const practice = scene.children.some((o) => /^hingeAimDoll/.test(o.name));
+    const ground = groundHeight(meshes, x, z, practice ? 0 : middle?.y ?? null);
+
+    const geometry = (attributes, index) => {
+      const g = new Geometry();
+      for (const [name, data, size] of attributes) g.setAttribute(name, new Attribute(new Float32Array(data), size));
+      g.setIndex(new Attribute(new Uint32Array(index), 1));
+      return g;
+    };
+    const add = (g, material, name) => {
+      const mesh = new Mesh(g, material);
+      mesh.name = 'nuke_' + name;
+      mesh.frustumCulled = false;
+      mesh.raycast = () => {};
+      scene.add(mesh);
+      return mesh;
+    };
+
+    const model = custom ? parseObj(custom, c) : placeholder(c);
+    const bomb = add(geometry([['position', model.P, 3], ['color', model.C, 3]], model.I), gameMaterial, 'bomb');
+    bomb.scale.set(c.bombSize, c.bombSize, c.bombSize);
+
+    const corner = [], seed = [], index = [];
+    for (let i = 0; i < c.particles; i++) {
+      const s = [Math.random(), Math.random(), Math.random(), Math.random()];
+      for (const co of [[-1, -1], [1, -1], [1, 1], [-1, 1]]) { corner.push(...co); seed.push(...s); }
+      index.push(...[0, 1, 2, 0, 2, 3].map((k) => i * 4 + k));
+    }
+    const vec = ([a, b, d]) => ({ value: { x: a, y: b, z: d, isVector3: true } });
+    const num = (value) => ({ value });
+    const uniforms = {
+      age: num(0), origin: vec([x, ground, z]), scale: num(c.blastSize / 100), tall: num(c.blastHeight / 100),
+      life: num(c.blastTime), speed: num(c.waveSpeed), wave: num(c.wave ? 1 : 0), opacity: num(c.opacity / 100),
+      fireColor: vec(rgb(c.fireColor)), smokeColor: vec(rgb(c.smokeColor)),
+    };
+    const cloud = add(
+      geometry([['position', new Array(c.particles * 12).fill(0), 3], ['corner', corner, 2], ['seed', seed, 4]], index),
+      new Material({ uniforms, vertexShader: VERTEX, fragmentShader: FRAGMENT, transparent: true, depthWrite: false, side: 2 }),
+      'cloud');
+    cloud.visible = false;
+
+    active = true;
+    playSound(c);
+    showCustomMessage(c.customMsg || 'NUKE', Math.max(3000, c.fallTime * 1000));
+    if (!isRemote) sendSync(x, z);
+
+    const { fallTime, blastTime, dropHeight, spin } = c;
+    const start = performance.now();
+    let exploded = false;
+    const frame = () => {
+      const t = (performance.now() - start) / 1000;
+      if (!map.parent || t > fallTime + blastTime) {
+        for (const mesh of [bomb, cloud]) { scene.remove(mesh); mesh.geometry.dispose(); }
+        cloud.material.dispose();
+        active = false;
+        return;
+      }
+      if (t < fallTime) {
+        bomb.position.set(x, ground + dropHeight * (1 - (t / fallTime) ** 2), z);
+        bomb.rotation.set(0, t * spin, 0);
+        bomb.updateMatrixWorld(true);
+      } else {
+        if (!exploded) { exploded = true; bomb.visible = false; cloud.visible = true; flash(c); shake(c); }
+        uniforms.age.value = t - fallTime;
+      }
+      requestAnimationFrame(frame);
+    };
+    frame();
+    return '';
+  }
+
+  function drop() {
+    const found = findMap();
+    if (!found) return 'No map found. Start a game first.';
+
+    const practice = found.scene.children.some((o) => /^hingeAimDoll/.test(o.name));
+    const x = (practice ? 1 : 0) + cfg.offsetX;
+    const z = (practice ? -8 : 0) + cfg.offsetZ;
+    return dropAt(x, z, false);
+  }
+
+  function saveCurrentPosition() {
+    const pos = getPlayerPos();
+    if (!pos) return 'Player position not found.';
+
+    const found = findMap();
+    if (!found) return 'No map found.';
+
+    const practice = found.scene.children.some((o) => /^hingeAimDoll/.test(o.name));
+    const baseX = practice ? 1 : 0;
+    const baseZ = practice ? -8 : 0;
+
+    cfg.offsetX = Math.round((pos.x - baseX) * 10) / 10;
+    cfg.offsetZ = Math.round((pos.z - baseZ) * 10) / 10;
+    save();
+
+    return `Position saved (X: ${cfg.offsetX}, Z: ${cfg.offsetZ}). Press G to drop.`;
+  }
+
+  // ---- Settings menu ----
+  const SETTINGS = [
+    ['Bomb'],
+    ['bombSize', 'Size', 1, 40, 1],
+    ['bombLight', 'Brightness %', 20, 300, 10],
+    ['bombColor', 'Color'],
+    ['stripeColor', 'Stripe Color'],
+    ['dropHeight', 'Drop Height', 20, 600, 10],
+    ['fallTime', 'Fall Time (s)', 1, 15, 0.5],
+    ['spin', 'Spin', 0, 10, 0.5],
+    ['offsetX', 'Position X', -80, 80, 1],
+    ['offsetZ', 'Position Z', -80, 80, 1],
+    ['Flash'],
+    ['flash', 'Brightness %', 0, 100, 1],
+    ['flashTime', 'Duration (ms)', 100, 5000, 100],
+    ['flashSize', 'Size %', 10, 100, 5],
+    ['flashColor', 'Color'],
+    ['flashSoft', 'Soft Edge'],
+    ['Explosion'],
+    ['blastSize', 'Size %', 20, 400, 10],
+    ['blastHeight', 'Mushroom Height %', 30, 300, 10],
+    ['blastTime', 'Duration (s)', 4, 40, 1],
+    ['particles', 'Particles', 200, 3000, 100],
+    ['opacity', 'Opacity %', 10, 100, 5],
+    ['fireColor', 'Fire Color'],
+    ['smokeColor', 'Smoke Color'],
+    ['wave', 'Shockwave'],
+    ['waveSpeed', 'Wave Speed', 5, 80, 1],
+    ['shake', 'Screen Shake', 0, 100, 5],
+    ['Sound'],
+    ['boomVolume', 'Explosion', 0, 100, 5],
+    ['whistleVolume', 'Siren', 0, 100, 5],
+  ];
+
+  let panel = null, waitingForKey = false;
+  const el = (tag, props = {}, parent) => {
+    const e = Object.assign(document.createElement(tag), props);
+    parent?.append(e);
+    return e;
+  };
+  const keyName = () => cfg.key.replace(/^(Key|Digit)/, '');
+  const close = () => { panel?.remove(); panel = null; waitingForKey = false; };
+
+  function open() {
+    if (panel) return;
+    if (document.pointerLockElement) document.exitPointerLock();
+    panel = el('div', { id: 'nukePanel', className: 'dialog wrinkledPaper blueNight' });
+    for (const type of ['mousedown', 'mouseup', 'click', 'pointerdown', 'pointerup', 'touchstart', 'touchend', 'wheel', 'keyup']) {
+      panel.addEventListener(type, (e) => e.stopPropagation());
+    }
+    el('style', { textContent: `
+      #nukePanel { position:fixed; left:50%; top:50%; right:auto; bottom:auto; margin:0; transform:translate(-50%,-50%); z-index:600;
+        width:min(480px,94vw); max-height:88vh; box-sizing:border-box; padding:22px; display:flex; flex-direction:column; color:var(--default-text-color,#000); }
+      #nukePanel .list { overflow-y:auto; min-height:0; flex:1; padding-right:8px; }
+      #nukePanel h3 { margin:14px 0 6px; }
+      #nukePanel label { display:flex; align-items:center; gap:10px; min-height:32px; font-size:19px; }
+      #nukePanel label span:first-child { flex:1; }
+      #nukePanel label span.value { width:52px; text-align:right; }
+      #nukePanel input[type=range] { width:160px; }
+      #nukePanel input[type=text] { width:220px; font-size:16px; padding:4px 8px; }
+      #nukePanel .buttons { display:flex; flex-direction:column; align-items:stretch; gap:8px; margin-top:14px; }
+      #nukePanel button { padding:8px 12px; font-size:18px; margin:0; width:100%; }` }, panel);
+    el('h2', { className: 'dialogTitle blueNight', textContent: 'Nuke' }, panel);
+    const list = el('div', { className: 'list' }, panel);
+    const status = el('div', { style: 'margin-top:8px;font-size:16px;' }, panel);
+
+    for (const [key, label, min, max, step] of SETTINGS) {
+      if (label === undefined) { el('h3', { textContent: key }, list); continue; }
+      const row = el('label', {}, list);
+      el('span', { textContent: label }, row);
+      const type = typeof cfg[key] === 'boolean' ? 'checkbox' : typeof cfg[key] === 'string' ? 'color' : 'range';
+      const input = el('input', { type }, row);
+      if (type === 'range') Object.assign(input, { min, max, step });
+      if (type === 'checkbox') input.checked = cfg[key]; else input.value = cfg[key];
+      const value = type === 'range' ? el('span', { className: 'value', textContent: cfg[key] }, row) : null;
+      input.oninput = () => {
+        cfg[key] = type === 'checkbox' ? input.checked : type === 'range' ? Number(input.value) : input.value;
+        if (value) value.textContent = cfg[key];
+        save();
+      };
+    }
+
+    // Custom Message
+    el('h3', { textContent: 'Custom Screen Message' }, list);
+    const msgRow = el('label', {}, list);
+    el('span', { textContent: 'Message (red)' }, msgRow);
+    const msgInput = el('input', { type: 'text', value: cfg.customMsg || '', maxlength: 28, placeholder: 'NUKE INCOMING' }, msgRow);
+    msgInput.oninput = () => {
+      cfg.customMsg = msgInput.value.slice(0, 28);
+      save();
+    };
+
+    el('h3', { textContent: 'Custom Model & Key' }, list);
+    const fileRow = el('label', {}, list);
+    el('span', { textContent: 'Load .obj (+ .mtl)' }, fileRow);
+    const file = el('input', { type: 'file', accept: '.obj,.mtl', multiple: true }, fileRow);
+    file.onchange = async () => {
+      const files = [...file.files];
+      const read = (end) => files.find((f) => f.name.toLowerCase().endsWith(end))?.text();
+      const obj = await read('.obj'), mtl = await read('.mtl');
+      if (!obj) { status.textContent = 'Please select an .obj file.'; return; }
+      custom = { obj, mtl: mtl || '' };
+      try {
+        localStorage.setItem(MODEL_STORE, JSON.stringify(custom));
+        status.textContent = 'Model loaded and saved.';
+      } catch (e) {
+        localStorage.removeItem(MODEL_STORE);
+        status.textContent = 'Model loaded, but too large to save.';
+      }
+    };
+    const noseRow = el('label', {}, list);
+    el('span', { textContent: 'Nose points to (in file)' }, noseRow);
+    const nose = el('select', {}, noseRow);
+    for (const n of Object.keys(TURN)) el('option', { value: n, textContent: n.toUpperCase() }, nose);
+    nose.value = cfg.nose;
+    nose.onchange = () => { cfg.nose = nose.value; save(); };
+
+    // Buttons – vertical
+    const buttons = el('div', { className: 'buttons' }, panel);
+    const button = (text, action) => {
+      const b = el('button', { className: 'dialog-button blueNight wrinkledPaper', textContent: text }, buttons);
+      b.onclick = () => action(b);
+      return b;
+    };
+    button(`Key: ${keyName()}`, (b) => { waitingForKey = b; b.textContent = 'Press a key...'; });
+    button('Save Position', () => {
+      status.textContent = saveCurrentPosition();
+    });
+    button('Test (drop now)', () => { const error = drop(); if (error) status.textContent = error; else close(); });
+    button('Remove Model', () => { custom = null; localStorage.removeItem(MODEL_STORE); status.textContent = 'Placeholder active.'; });
+    button('Reset', () => { cfg = { ...DEFAULTS }; save(); close(); open(); });
+    button('Close', close);
+
+    (document.getElementById('gameWrapper') || document.body).append(panel);
+  }
+
+  // ---- Main menu button ----
+  const ICON = `<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'><circle cx='32' cy='32' r='30' fill='#f2bf1a'/><circle cx='32' cy='32' r='6'/><path d='M27 23L18 8a28 28 0 0128 0l-9 15a10 10 0 00-10 0zM43 32h18a28 28 0 01-14 25l-9-16a10 10 0 005-9zM26 41l-9 16A28 28 0 013 32h18a10 10 0 005 9z'/></svg>`;
+  function addButton() {
+    const menu = document.querySelector('#mainMenu .menu-buttons-container');
+    if (!menu || menu.querySelector('#nukeButton')) return;
+    const box = el('div', { id: 'nukeButton', className: 'main-menu-button-container' });
+    const button = el('button', { type: 'button', className: 'wrinkledPaper main-menu-button' }, box);
+    button.setAttribute('aria-label', 'Nuke');
+    button.style.setProperty('--wrinkled-paper-seed', String(1 + Math.floor(Math.random() * 99998)));
+    button.onclick = open;
+    const icon = el('div', { className: 'buttonImage' }, button);
+    icon.style.backgroundImage = `url("data:image/svg+xml,${encodeURIComponent(ICON)}")`;
+    icon.style.backgroundSize = '66%';
+    el('div', { className: 'main-menu-button-text whiteBigText blueNight', textContent: 'Nuke' }, box);
+    const shop = [...menu.querySelectorAll('.main-menu-button-container')].find((c) => /shop/i.test(c.textContent));
+    if (shop) shop.after(box); else menu.append(box);
+  }
+  setInterval(addButton, 1000);
+
+  // ---- Keys ----
+  window.addEventListener('keydown', (e) => {
+    if (waitingForKey) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      if (e.code !== 'Escape') { cfg.key = e.code; save(); }
+      waitingForKey.textContent = `Key: ${keyName()}`;
+      waitingForKey = false;
+      return;
+    }
+    if (e.code === 'Escape' && panel) { e.stopImmediatePropagation(); close(); return; }
+    if (e.repeat || e.ctrlKey || e.altKey || e.metaKey) return;
+    if (e.code === MENU_KEY) { e.preventDefault(); panel ? close() : open(); return; }
+    if (/^(INPUT|TEXTAREA|SELECT)$/.test(e.target?.tagName)) return;
+    if (e.code === cfg.key) drop();
+  }, true);
+})();
