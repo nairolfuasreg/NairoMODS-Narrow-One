@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Narrow One Nuke
 // @namespace    narrow-one-nuke
-// @version      2.9
-// @description  Purely visual client-side nuke with settings menu (main menu button or F8). Compact squad sync + custom message + real siren.
+// @version      3.3
+// @description  Client-side nuke effect with settings menu (F8) and squad sync.
 // @match        https://narrow.one/*
 // @match        https://*.narrow.one/*
 // @run-at       document-start
@@ -17,6 +17,7 @@
   const MODEL_STORE = 'n1nuke_model';
   const SYNC_PREFIX = 'N1:';
   const SIREN_URL = 'https://www.myinstants.com/media/sounds/danger-siren-alarm_BfknMds.mp3';
+  const DROP_COOLDOWN = 2000;
 
   const KEY_MAP = {
     a: 'bombSize',
@@ -26,7 +27,7 @@
     e: 'dropHeight',
     f: 'fallTime',
     g: 'spin',
-    h: 'nose',
+    h: 'color3',
     i: 'flash',
     j: 'flashTime',
     k: 'flashSize',
@@ -37,8 +38,8 @@
     p: 'blastTime',
     q: 'particles',
     r: 'opacity',
-    s: 'fireColor',
-    t: 'smokeColor',
+    s: 'color1',
+    t: 'color2',
     u: 'wave',
     v: 'waveSpeed',
     w: 'shake',
@@ -53,7 +54,10 @@
     dropHeight: 400, fallTime: 5, spin: 1.5, nose: '-y',
     flash: 20, flashTime: 1200, flashSize: 100, flashColor: '#fff8e0', flashSoft: false,
     blastSize: 100, blastHeight: 100, blastTime: 14, particles: 900, opacity: 85,
-    fireColor: '#ff4005', smokeColor: '#2a2623', wave: true, waveSpeed: 24, shake: 20,
+    color1: '#ffffff',
+    color2: '#ff0000',
+    color3: '#2a2623',
+    wave: true, waveSpeed: 24, shake: 20,
     boomVolume: 50, whistleVolume: 50,
     customMsg: 'NUKE INCOMING'
   };
@@ -63,6 +67,8 @@
   try {
     const old = JSON.parse(localStorage.getItem(STORE) || '{}');
     for (const k in DEFAULTS) if (typeof old[k] === typeof DEFAULTS[k]) cfg[k] = old[k];
+    if (old.fireColor && !old.color1) cfg.color1 = old.fireColor;
+    if (old.smokeColor && !old.color3) cfg.color3 = old.smokeColor;
     custom = JSON.parse(localStorage.getItem(MODEL_STORE));
   } catch (e) {}
   const save = () => { try { localStorage.setItem(STORE, JSON.stringify(cfg)); } catch (e) {} };
@@ -107,7 +113,7 @@
     configurable: true
   });
 
-  // ========== Compact encode / decode (spaces → _) ==========
+  // ========== Compact encode / decode ==========
   function encodePayload(x, z) {
     const parts = [`X${(+x.toFixed(1))}`, `Z${(+z.toFixed(1))}`];
     for (const [short, full] of Object.entries(KEY_MAP)) {
@@ -115,7 +121,6 @@
       if (typeof val === 'boolean') val = val ? 1 : 0;
       if (typeof val === 'string' && val.startsWith('#')) val = val.slice(1);
       if (full === 'customMsg') {
-        // spaces → underscore, limit length, remove commas
         val = String(val || '')
           .slice(0, 28)
           .replace(/,/g, '')
@@ -138,12 +143,9 @@
       if (key === 'Z') { data.z = parseFloat(valStr); continue; }
       const full = KEY_MAP[key];
       if (!full) continue;
-      if (full.endsWith('Color')) {
+      if (full.startsWith('color') || full.endsWith('Color')) {
         data[full] = '#' + valStr;
-      } else if (full === 'nose') {
-        data[full] = valStr;
       } else if (full === 'customMsg') {
-        // underscore → space
         data[full] = valStr.replace(/_/g, ' ');
       } else if (full === 'flashSoft' || full === 'wave') {
         data[full] = valStr === '1';
@@ -312,12 +314,12 @@
     return { P, C, I };
   }
 
-  // ---- Shader ----
+  // ---- Shader (3 colors) ----
   const VERTEX = `
     attribute vec2 corner;
     attribute vec4 seed;
     uniform float age, scale, tall, life, speed, wave, opacity;
-    uniform vec3 origin, fireColor, smokeColor;
+    uniform vec3 origin, color1, color2, color3;
     varying vec2 vCorner;
     varying vec4 vColor;
     void main() {
@@ -341,9 +343,8 @@
         alpha = wave * (1.0 - smoothstep(0.8, 3.0, age));
       }
       vec3 p = origin + vec3(cos(a) * r, y, sin(a) * r) * scale;
-      vec3 fire = mix(fireColor, vec3(1.0, 0.95, 0.6), smoothstep(0.35, 0.9, heat));
-      vec3 smoke = smokeColor + seed.y * 0.1;
-      vColor = vec4(mix(smoke, fire, smoothstep(0.05, 0.45, heat)), alpha * opacity);
+      vec3 mid = mix(color2, color1, smoothstep(0.35, 0.9, heat));
+      vColor = vec4(mix(color3, mid, smoothstep(0.05, 0.45, heat)), alpha * opacity);
       vCorner = corner;
       vec4 view = viewMatrix * vec4(p, 1.0);
       view.xy += corner * size * scale;
@@ -366,42 +367,28 @@
     return object.constructor;
   }
 
-  // ---- Custom red message on screen ----
+  // ---- Custom red message ----
   function showCustomMessage(text, duration = 4000) {
     if (!text) return;
     const el = document.createElement('div');
     el.textContent = text;
     el.style.cssText = `
-      position: fixed;
-      top: 18%;
-      left: 50%;
-      transform: translateX(-50%);
-      z-index: 99999;
-      color: #ff2020;
-      font-size: 42px;
-      font-weight: 900;
-      font-family: Impact, Arial Black, sans-serif;
+      position: fixed; top: 18%; left: 50%; transform: translateX(-50%); z-index: 99999;
+      color: #ff2020; font-size: 42px; font-weight: 900; font-family: Impact, Arial Black, sans-serif;
       text-shadow: 0 0 12px #ff0000, 0 0 24px #ff0000, 3px 3px 0 #000;
-      pointer-events: none;
-      text-align: center;
-      letter-spacing: 2px;
+      pointer-events: none; text-align: center; letter-spacing: 2px;
       animation: nukeMsgPulse 0.6s ease-in-out infinite alternate;
     `;
     const style = document.createElement('style');
-    style.textContent = `
-      @keyframes nukeMsgPulse {
-        from { transform: translateX(-50%) scale(1); opacity: 1; }
-        to   { transform: translateX(-50%) scale(1.08); opacity: 0.85; }
-      }
-    `;
+    style.textContent = `@keyframes nukeMsgPulse {
+      from { transform: translateX(-50%) scale(1); opacity: 1; }
+      to   { transform: translateX(-50%) scale(1.08); opacity: 0.85; }
+    }`;
     document.body.append(style, el);
-    setTimeout(() => {
-      el.remove();
-      style.remove();
-    }, duration);
+    setTimeout(() => { el.remove(); style.remove(); }, duration);
   }
 
-  // ---- Sound (real Danger Siren from Myinstants) + Flash + Shake ----
+  // ---- Sound + Flash + Shake ----
   let sound = null;
   let sirenAudio = null;
 
@@ -410,29 +397,16 @@
     sound.resume();
     const now = sound.currentTime, boom = now + c.fallTime;
 
-    // Real Danger Siren Alarm
     if (c.whistleVolume > 0) {
       try {
-        if (sirenAudio) {
-          sirenAudio.pause();
-          sirenAudio = null;
-        }
+        if (sirenAudio) { sirenAudio.pause(); sirenAudio = null; }
         sirenAudio = new Audio(SIREN_URL);
         sirenAudio.volume = Math.min(1, c.whistleVolume / 100);
         sirenAudio.play().catch(() => {});
-        // stop roughly when bomb hits
-        setTimeout(() => {
-          if (sirenAudio) {
-            sirenAudio.pause();
-            sirenAudio = null;
-          }
-        }, c.fallTime * 1000 + 200);
-      } catch (e) {
-        console.warn('[Nuke] Siren play failed', e);
-      }
+        setTimeout(() => { if (sirenAudio) { sirenAudio.pause(); sirenAudio = null; } }, c.fallTime * 1000 + 200);
+      } catch (e) {}
     }
 
-    // Explosion boom
     if (c.boomVolume) {
       const length = sound.sampleRate * 6, buffer = sound.createBuffer(1, length, sound.sampleRate);
       const data = buffer.getChannelData(0);
@@ -470,24 +444,15 @@
     canvas.animate(frames, { duration: 1500 });
   }
 
-  // ========== Send via real network ==========
+  // ========== Send ==========
   function sendSync(x, z) {
     try {
       const network = mainInstance?.network;
-      if (!network || typeof network.sendChatMessage !== 'function') {
-        console.warn('[Nuke] network.sendChatMessage not available');
-        return;
-      }
+      if (!network || typeof network.sendChatMessage !== 'function') return;
       const msg = encodePayload(x, z);
-      if (msg.length > 200) {
-        console.warn('[Nuke] Message too long:', msg.length);
-        return;
-      }
+      if (msg.length > 200) return;
       network.sendChatMessage(msg);
-      console.log('[Nuke] Sync sent:', msg.length, 'chars →', msg);
-    } catch (e) {
-      console.error('[Nuke] Send error:', e);
-    }
+    } catch (e) {}
   }
 
   // ========== Receive ==========
@@ -508,7 +473,6 @@
           node.style.overflow = 'hidden';
           node.style.opacity = '0';
 
-          // Match the whole N1:... payload (no spaces thanks to _ encoding)
           const match = text.match(/N1:[^\s]*/);
           if (!match) continue;
 
@@ -518,7 +482,7 @@
           const key = data.x + ',' + data.z + ',' + (data.bombSize || 0);
           if (seenMessages.has(key)) continue;
           seenMessages.add(key);
-          setTimeout(() => seenMessages.delete(key), 20000);
+          setTimeout(() => seenMessages.delete(key), 2500);
 
           const remoteCfg = { ...cfg };
           for (const k of Object.values(KEY_MAP)) {
@@ -533,13 +497,21 @@
   setInterval(watchChat, 2000);
   setTimeout(watchChat, 1500);
 
-  // ---- Drop ----
-  let active = false;
+  // ---- Drop (multiple bombs + 2s local cooldown) ----
+  let lastLocalDrop = 0;
+
   function dropAt(x, z, isRemote = false, overrideCfg = null) {
     const c = overrideCfg || cfg;
 
+    if (!isRemote) {
+      const now = performance.now();
+      if (now - lastLocalDrop < DROP_COOLDOWN) {
+        return 'Cooldown (2s)...';
+      }
+      lastLocalDrop = now;
+    }
+
     const found = findMap();
-    if (active) return 'A bomb is already falling.';
     if (!found) return 'No map found. Start a game first.';
     const { scene, map, meshes } = found;
     const materials = [];
@@ -585,9 +557,13 @@
     const vec = ([a, b, d]) => ({ value: { x: a, y: b, z: d, isVector3: true } });
     const num = (value) => ({ value });
     const uniforms = {
-      age: num(0), origin: vec([x, ground, z]), scale: num(c.blastSize / 100), tall: num(c.blastHeight / 100),
-      life: num(c.blastTime), speed: num(c.waveSpeed), wave: num(c.wave ? 1 : 0), opacity: num(c.opacity / 100),
-      fireColor: vec(rgb(c.fireColor)), smokeColor: vec(rgb(c.smokeColor)),
+      age: num(0), origin: vec([x, ground, z]),
+      scale: num(c.blastSize / 100), tall: num(c.blastHeight / 100),
+      life: num(c.blastTime), speed: num(c.waveSpeed),
+      wave: num(c.wave ? 1 : 0), opacity: num(c.opacity / 100),
+      color1: vec(rgb(c.color1)),
+      color2: vec(rgb(c.color2)),
+      color3: vec(rgb(c.color3)),
     };
     const cloud = add(
       geometry([['position', new Array(c.particles * 12).fill(0), 3], ['corner', corner, 2], ['seed', seed, 4]], index),
@@ -595,10 +571,16 @@
       'cloud');
     cloud.visible = false;
 
-    active = true;
     playSound(c);
     showCustomMessage(c.customMsg || 'NUKE', Math.max(3000, c.fallTime * 1000));
-    if (!isRemote) sendSync(x, z);
+
+    if (!isRemote) {
+      // prevent own chat message from triggering a second bomb
+      const key = (+x.toFixed(1)) + ',' + (+z.toFixed(1)) + ',' + (c.bombSize || 0);
+      seenMessages.add(key);
+      setTimeout(() => seenMessages.delete(key), 2500);
+      sendSync(x, z);
+    }
 
     const { fallTime, blastTime, dropHeight, spin } = c;
     const start = performance.now();
@@ -608,7 +590,6 @@
       if (!map.parent || t > fallTime + blastTime) {
         for (const mesh of [bomb, cloud]) { scene.remove(mesh); mesh.geometry.dispose(); }
         cloud.material.dispose();
-        active = false;
         return;
       }
       if (t < fallTime) {
@@ -628,7 +609,6 @@
   function drop() {
     const found = findMap();
     if (!found) return 'No map found. Start a game first.';
-
     const practice = found.scene.children.some((o) => /^hingeAimDoll/.test(o.name));
     const x = (practice ? 1 : 0) + cfg.offsetX;
     const z = (practice ? -8 : 0) + cfg.offsetZ;
@@ -638,22 +618,44 @@
   function saveCurrentPosition() {
     const pos = getPlayerPos();
     if (!pos) return 'Player position not found.';
-
     const found = findMap();
     if (!found) return 'No map found.';
-
     const practice = found.scene.children.some((o) => /^hingeAimDoll/.test(o.name));
     const baseX = practice ? 1 : 0;
     const baseZ = practice ? -8 : 0;
-
     cfg.offsetX = Math.round((pos.x - baseX) * 10) / 10;
     cfg.offsetZ = Math.round((pos.z - baseZ) * 10) / 10;
     save();
-
     return `Position saved (X: ${cfg.offsetX}, Z: ${cfg.offsetZ}). Press G to drop.`;
   }
 
-  // ---- Settings menu ----
+  function copySyncMessage() {
+    const found = findMap();
+    const practice = found?.scene?.children.some((o) => /^hingeAimDoll/.test(o.name));
+    const x = (practice ? 1 : 0) + cfg.offsetX;
+    const z = (practice ? -8 : 0) + cfg.offsetZ;
+    const msg = encodePayload(x, z);
+    if (msg.length > 200) return 'Message too long (' + msg.length + ' chars)';
+    if (navigator.clipboard?.writeText) {
+      navigator.clipboard.writeText(msg);
+      return 'Copied to clipboard! (' + msg.length + ' chars)';
+    }
+    const ta = document.createElement('textarea');
+    ta.value = msg;
+    ta.style.cssText = 'position:fixed;opacity:0';
+    document.body.appendChild(ta);
+    ta.select();
+    try {
+      document.execCommand('copy');
+      document.body.removeChild(ta);
+      return 'Copied to clipboard! (' + msg.length + ' chars)';
+    } catch (e) {
+      document.body.removeChild(ta);
+      return 'Copy failed';
+    }
+  }
+
+  // ---- Settings ----
   const SETTINGS = [
     ['Bomb'],
     ['bombSize', 'Size', 1, 40, 1],
@@ -677,8 +679,9 @@
     ['blastTime', 'Duration (s)', 4, 40, 1],
     ['particles', 'Particles', 200, 3000, 100],
     ['opacity', 'Opacity %', 10, 100, 5],
-    ['fireColor', 'Fire Color'],
-    ['smokeColor', 'Smoke Color'],
+    ['color1', 'Color 1 (Core)'],
+    ['color2', 'Color 2 (Mid)'],
+    ['color3', 'Color 3 (Smoke)'],
     ['wave', 'Shockwave'],
     ['waveSpeed', 'Wave Speed', 5, 80, 1],
     ['shake', 'Screen Shake', 0, 100, 5],
@@ -735,15 +738,11 @@
       };
     }
 
-    // Custom Message
     el('h3', { textContent: 'Custom Screen Message' }, list);
     const msgRow = el('label', {}, list);
     el('span', { textContent: 'Message (red)' }, msgRow);
     const msgInput = el('input', { type: 'text', value: cfg.customMsg || '', maxlength: 28, placeholder: 'NUKE INCOMING' }, msgRow);
-    msgInput.oninput = () => {
-      cfg.customMsg = msgInput.value.slice(0, 28);
-      save();
-    };
+    msgInput.oninput = () => { cfg.customMsg = msgInput.value.slice(0, 28); save(); };
 
     el('h3', { textContent: 'Custom Model & Key' }, list);
     const fileRow = el('label', {}, list);
@@ -770,17 +769,16 @@
     nose.value = cfg.nose;
     nose.onchange = () => { cfg.nose = nose.value; save(); };
 
-    // Buttons – vertical
     const buttons = el('div', { className: 'buttons' }, panel);
     const button = (text, action) => {
       const b = el('button', { className: 'dialog-button blueNight wrinkledPaper', textContent: text }, buttons);
       b.onclick = () => action(b);
       return b;
     };
+
     button(`Key: ${keyName()}`, (b) => { waitingForKey = b; b.textContent = 'Press a key...'; });
-    button('Save Position', () => {
-      status.textContent = saveCurrentPosition();
-    });
+    button('Save Position', () => { status.textContent = saveCurrentPosition(); });
+    button('Copy Sync Message', () => { status.textContent = copySyncMessage(); });
     button('Test (drop now)', () => { const error = drop(); if (error) status.textContent = error; else close(); });
     button('Remove Model', () => { custom = null; localStorage.removeItem(MODEL_STORE); status.textContent = 'Placeholder active.'; });
     button('Reset', () => { cfg = { ...DEFAULTS }; save(); close(); open(); });
